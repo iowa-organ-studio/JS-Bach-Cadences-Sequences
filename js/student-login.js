@@ -138,95 +138,118 @@ onAuthStateChanged(auth, async (user) => {
 
 const APP_ID = "js-bach";
 const MAX_ATTEMPT_SECONDS = 300;
+const MIN_ATTEMPT_SECONDS = 60;
 
-// Remember the most recent bass line in this browser.
+// Kept only so logout can clear any value an older version left behind.
 const ATTEMPT_KEY = "iowaOrganJsBachCurrentAttempt";
 
+// A bass line counts as practice only after 60 continuous seconds in a
+// visible tab. Nothing is written to Firebase before then, so quickly
+// generating new lines creates no records. Attempts are kept in memory.
+let activeAttempt = null;
+let creditTimer = null;
 let attemptQueue = Promise.resolve();
 
-function finishAttempt(attempt, durationSeconds) {
-  return updateDoc(
-    doc(
-      db,
-      "users",
-      attempt.uid,
-      "webPractice",
-      attempt.id
-    ),
-    {
-      durationSeconds: Math.min(
-        MAX_ATTEMPT_SECONDS,
-        Math.max(0, durationSeconds)
-      )
-    }
+function attemptSeconds(attempt) {
+  return Math.min(
+    MAX_ATTEMPT_SECONDS,
+    Math.max(0, Math.floor(((attempt.endedAt || Date.now()) - attempt.startedAt) / 1000))
   );
 }
 
-async function recordAttempt() {
+function cancelCreditTimer() {
+  if (creditTimer !== null) {
+    clearTimeout(creditTimer);
+    creditTimer = null;
+  }
+}
+
+async function saveQualifiedAttempt(attempt) {
+  if (attempt.saved || attempt.saving || attemptSeconds(attempt) < MIN_ATTEMPT_SECONDS) return;
+  attempt.saving = true;
+
+  try {
+    if (!auth.currentUser || localStorage.getItem(STORAGE_KEY) !== attempt.uid) return;
+
+    const attemptRef = await addDoc(
+      collection(db, "users", attempt.uid, "webPractice"),
+      {
+        app: APP_ID,
+        exercise: attempt.title,
+        key: attempt.key,
+        startedAt: serverTimestamp(),
+        durationSeconds: attemptSeconds(attempt)
+      }
+    );
+
+    attempt.saved = attemptRef.id;
+  } catch (error) {
+    console.error("Could not save qualified practice:", error);
+  } finally {
+    attempt.saving = false;
+  }
+}
+
+async function finishAttempt(attempt) {
+  if (!attempt || attemptSeconds(attempt) < MIN_ATTEMPT_SECONDS) return;
+
+  await saveQualifiedAttempt(attempt);
+
+  if (attempt.saved) {
+    try {
+      await updateDoc(
+        doc(db, "users", attempt.uid, "webPractice", attempt.saved),
+        { durationSeconds: attemptSeconds(attempt) }
+      );
+    } catch (error) {
+      console.warn("Could not finalize practice duration:", error);
+    }
+  }
+}
+
+function startAttempt() {
+  cancelCreditTimer();
+
+  const previous = activeAttempt;
   const uid = localStorage.getItem(STORAGE_KEY);
 
   // Visitors can use the exercises without logging in.
+  activeAttempt = null;
+
+  if (previous) {
+    previous.endedAt = Date.now();
+    attemptQueue = attemptQueue
+      .then(() => finishAttempt(previous))
+      .catch((error) => console.error(error));
+  }
+
   if (!uid || !auth.currentUser) return;
 
   const title = document.getElementById("titlePill")?.textContent?.trim() || "Unknown exercise";
+  const key = document.getElementById("keyPillValue")?.textContent?.trim() || "Unknown key";
 
-  const key = document
-    .getElementById("keyPillValue")
-    ?.textContent
-    ?.trim() || "Unknown key";
+  const attempt = { uid, title, key, startedAt: Date.now(), saved: null, saving: false };
+  activeAttempt = attempt;
 
-  const now = Date.now();
-
-  // Finish the previous attempt, if there is one.
-  const previousJSON = localStorage.getItem(ATTEMPT_KEY);
-
-  if (previousJSON) {
-    try {
-      const previous = JSON.parse(previousJSON);
-
-      if (previous.uid === uid && previous.id) {
-        const elapsedSeconds = Math.round(
-          (now - previous.startedAt) / 1000
-        );
-
-        await finishAttempt(previous, elapsedSeconds);
-      }
-    } catch (error) {
-      console.warn("Could not finish previous attempt:", error);
-    }
-  }
-
-  // Create a new attempt.
-  const attemptRef = await addDoc(
-    collection(db, "users", uid, "webPractice"),
-    {
-      app: APP_ID,
-      exercise: title,
-      key: key,
-      startedAt: serverTimestamp(),
-      durationSeconds: MAX_ATTEMPT_SECONDS
-    }
-  );
-
-  // The default duration is five minutes.
-  // Generating another bass line replaces it with
-  // the actual elapsed time, capped at five minutes.
-  localStorage.setItem(
-    ATTEMPT_KEY,
-    JSON.stringify({
-      uid: uid,
-      id: attemptRef.id,
-      startedAt: now
-    })
-  );
+  creditTimer = setTimeout(() => {
+    attemptQueue = attemptQueue
+      .then(() => saveQualifiedAttempt(attempt))
+      .catch((error) => console.error(error));
+  }, MIN_ATTEMPT_SECONDS * 1000);
 }
 
-// Expose a safe function for js-bach.js.
-window.recordBassLineAttempt = function () {
-  attemptQueue = attemptQueue
-    .then(() => recordAttempt())
-    .catch((error) => {
-      console.error("Could not record bass line:", error);
-    });
-};
+// Finalize when the page is hidden. A short attempt produces no write.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden" && activeAttempt) {
+    cancelCreditTimer();
+    const attempt = activeAttempt;
+    attempt.endedAt = Date.now();
+    activeAttempt = null;
+    attemptQueue = attemptQueue
+      .then(() => finishAttempt(attempt))
+      .catch((error) => console.error(error));
+  }
+});
 
+// Expose a safe function for the exercise script.
+window.recordBassLineAttempt = startAttempt;
